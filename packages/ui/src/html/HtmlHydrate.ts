@@ -50,7 +50,6 @@ const matches = (node: Node, tag: string | null): boolean =>
     ? node.nodeType === TEXT
     : (node as Element).localName === tag
 
-/** Whether `element` is, or is inside, a defined custom element, which may have added attributes and children of its own. */
 const inDefined = (element: Element): boolean => {
   // A parsed document has no window, so nothing in it is defined.
   const registry = element.ownerDocument.defaultView?.customElements
@@ -219,7 +218,7 @@ interface Building {
   names: Array<string> | undefined
   last: Node | undefined
   readonly rangeDepth: number
-  /** One of the view's children didn't adopt in place, so the rest aren't the element's own. */
+  /** Child adoption failed; discard leftover nodes rather than duplicate content. */
   rebuilt?: true
 }
 
@@ -339,8 +338,7 @@ const between = (
     node.parentNode!.removeChild(node)
   }
 
-  // A defined custom element can move the view's children into an element
-  // it made, like a button wrapping them: adoption continues inside it.
+  // Custom elements may wrap served children, for example in a button.
   const enter = (fits: (node: Node) => boolean): boolean => {
     const wrapper = at
     if (
@@ -402,8 +400,7 @@ const between = (
   ): void => {
     const element = node as Element
     const inside = parent === element || element.contains(parent)
-    // In a defined custom element, nodes after the view's children are the
-    // element's, unless the view's children didn't adopt in place.
+    // Preserve possible custom-element additions unless child adoption failed.
     let defined: boolean | undefined
     let extra = previous === undefined
       ? element.firstChild
@@ -428,7 +425,6 @@ const between = (
       }
     }
     if (inside) {
-      // The markers left in a wrapper the view's children were adopted in.
       for (let node = parent === element ? null : at; node !== null;) {
         const following = node.nextSibling
         if (markerOf(node) !== undefined) node.parentNode!.removeChild(node)
@@ -573,7 +569,6 @@ const between = (
       if (before !== null || list === undefined) base.insert(into, node, before)
       else {
         const previous = list.last
-        // `node`, or the wrapper in `into` it was adopted in.
         let top = node
         for (let up = node.parentNode; up !== null && up !== into;) {
           top = up
@@ -816,14 +811,14 @@ export const hydrateEffect = <
  * An instance whose state decodes only asynchronously keeps the server's
  * nodes until it has.
  *
- * Custom elements can be defined before hydrating. On adoption, a defined
- * custom element and the elements inside it keep the attributes the view
- * doesn't write and the nodes after the view's children, which the element
- * may have added; attributes the view writes still get the view's value. The
- * cost is that server drift there doesn't heal: an attribute or trailing
- * node the server rendered and the client view doesn't stays. Children the
- * element moved into an element it made, such as a button it wraps them in,
- * are adopted there.
+ * Custom elements can be defined before hydrating. A defined custom element
+ * and its descendants keep attributes the view doesn't write; attributes the
+ * view writes take its value. Adoption also follows children into wrappers
+ * added by the custom element and preserves trailing nodes, except hydration
+ * markers. If child adoption fails, leftover nodes are removed instead.
+ *
+ * The trade-off: server-only attributes and trailing nodes can remain on or
+ * inside defined custom elements when the client view no longer renders them.
  *
  * An instance the server rendered with its provided Layer ready, whose
  * Layer is still building here, keeps the server's nodes until the Layer is
