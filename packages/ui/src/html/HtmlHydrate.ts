@@ -380,24 +380,24 @@ const between = (
     // In a defined custom element, nodes after the view's children are the
     // element's, unless the view's children didn't adopt in place.
     let defined: boolean | undefined
-    const extra = previous === undefined
+    let extra = previous === undefined
       ? element.firstChild
       : previous.nextSibling
     if (extra !== null && (rebuilt || !(defined = inDefined(element)))) {
-      for (let node: ChildNode | null = extra; node !== null;) {
-        const following: ChildNode | null = node.nextSibling
-        element.removeChild(node)
-        node = following
+      while (extra !== null) {
+        const following: ChildNode | null = extra.nextSibling
+        element.removeChild(extra)
+        extra = following
       }
     }
     if (names !== undefined || propped === element || element.hasAttributes()) {
       const served = element.getAttributeNames()
       if (propped === element || served.length !== (names?.length ?? 0)) {
         for (const name of served) {
-          if (
-            names?.includes(name) !== true &&
-            !(defined ??= inDefined(element))
-          ) element.removeAttribute(name)
+          if (names?.includes(name) === true) continue
+          defined ??= inDefined(element)
+          if (defined) break
+          element.removeAttribute(name)
         }
       }
     }
