@@ -184,6 +184,16 @@ const Word = Html.component({
   view: (h) => h.text(h.props.word)
 })
 
+const LateWord = Html.component({
+  name: "LateWord",
+  model: LateLabel,
+  message: Schema.Never
+}).make({
+  init: () => "late",
+  update: ($) => $.model,
+  view: (h) => h.text("late word")
+})
+
 const Tabs = Html.component({
   name: "Tabs",
   model: Schema.Null,
@@ -200,6 +210,7 @@ const Tabs = Html.component({
       ),
       Tab(h).children("wrapped"),
       Tab(h).children(Word(h, { key: "b", props: { word: "word" } })),
+      Tab(h).children(LateWord(h, { key: "c" })),
       h.p("outside")
     )
 })
@@ -625,11 +636,15 @@ describe("HtmlHydrate", () => {
           tab("wrapped")
         }<i></i></x-tab><x-tab data-bound="">${
           tab("word")
+        }<i></i></x-tab><x-tab data-bound="">${
+          tab("late word")
         }<i></i></x-tab><p>outside</p></div>`
       )
       assert.deepStrictEqual([...app.querySelectorAll("button")], served)
-      served[2]!.click()
-      assert.strictEqual(served[2]!.getAttribute("aria-selected"), "true")
+      for (const wrapper of served.slice(2)) {
+        wrapper.click()
+        assert.strictEqual(wrapper.getAttribute("aria-selected"), "true")
+      }
     }).pipe(Effect.scoped))
 
   it.effect("drops drift in a parsed document, which has no custom elements", () =>

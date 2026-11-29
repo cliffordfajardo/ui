@@ -557,10 +557,18 @@ const between = (
       const held = holds.size > 0 && before === null
         ? holds.get(node)
         : undefined
-      if (held !== undefined && held.first.parentNode === into) {
-        into.insertBefore(node, held.first)
-        if (list !== undefined) list.last = held.last
-        return
+      if (held !== undefined) {
+        // The range can sit in a wrapper the custom element made in `into`.
+        let top = held.last
+        for (let up = held.first.parentNode; up !== null && up !== into;) {
+          top = up
+          up = up.parentNode
+        }
+        if (top.parentNode === into) {
+          held.first.parentNode!.insertBefore(node, held.first)
+          if (list !== undefined) list.last = top
+          return
+        }
       }
       if (before !== null || list === undefined) base.insert(into, node, before)
       else {
