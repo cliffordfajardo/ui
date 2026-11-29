@@ -52,7 +52,9 @@ const matches = (node: Node, tag: string | null): boolean =>
 
 /** Whether `element` is, or is inside, a defined custom element, which may have added attributes and children of its own. */
 const inDefined = (element: Element): boolean => {
-  const registry = element.ownerDocument.defaultView!.customElements
+  // A parsed document has no window, so nothing in it is defined.
+  const registry = element.ownerDocument.defaultView?.customElements
+  if (registry === undefined) return false
   for (
     let node: Element | null = element;
     node !== null;
@@ -337,10 +339,34 @@ const between = (
     node.parentNode!.removeChild(node)
   }
 
+  // A defined custom element can move the view's children into an element
+  // it made, like a button wrapping them: adoption continues inside it.
+  const enter = (fits: (node: Node) => boolean): boolean => {
+    const wrapper = at
+    if (
+      wrapper === null || wrapper === end || wrapper.nodeType !== ELEMENT ||
+      ours.has(wrapper)
+    ) return false
+    let first = wrapper.firstChild
+    while (first !== null && first.nodeType === COMMENT && !fits(first)) {
+      first = first.nextSibling
+    }
+    if (first === null || !fits(first) || !inDefined(wrapper as Element)) {
+      return false
+    }
+    parent = wrapper
+    at = wrapper.firstChild
+    return true
+  }
+
   const take = (tag: string | null): Node | null => {
     if (freshDepth > 0) return null
     let node = next()
     if (node === null) return null
+    if (
+      node !== bare && !matches(node, tag) &&
+      enter((first) => matches(first, tag))
+    ) node = next()!
     if (node === bare) {
       bare = undefined
       if (!matches(node, tag)) {
@@ -372,7 +398,6 @@ const between = (
   }
 
   const complete = (
-    into: Node,
     { node, names, last: previous, rangeDepth, rebuilt }: Building
   ): void => {
     const element = node as Element
@@ -383,10 +408,11 @@ const between = (
     let extra = previous === undefined
       ? element.firstChild
       : previous.nextSibling
-    if (extra !== null && (rebuilt || !(defined = inDefined(element)))) {
+    if (extra !== null) {
+      const keep = !rebuilt && (defined = inDefined(element))
       while (extra !== null) {
         const following: ChildNode | null = extra.nextSibling
-        element.removeChild(extra)
+        if (!keep || markerOf(extra) !== undefined) element.removeChild(extra)
         extra = following
       }
     }
@@ -402,12 +428,18 @@ const between = (
       }
     }
     if (inside) {
+      // The markers left in a wrapper the view's children were adopted in.
+      for (let node = parent === element ? null : at; node !== null;) {
+        const following = node.nextSibling
+        if (markerOf(node) !== undefined) node.parentNode!.removeChild(node)
+        node = following
+      }
       while (
         ranges.length > rangeDepth &&
         element.contains(ranges[ranges.length - 1]!.open)
       ) ranges.pop()
       at = element.nextSibling
-      parent = into
+      parent = element.parentNode!
     }
   }
 
@@ -533,25 +565,31 @@ const between = (
       if (before !== null || list === undefined) base.insert(into, node, before)
       else {
         const previous = list.last
+        // `node`, or the wrapper in `into` it was adopted in.
+        let top = node
+        for (let up = node.parentNode; up !== null && up !== into;) {
+          top = up
+          up = up.parentNode
+        }
         let ref = previous === undefined
           ? into.firstChild
           : previous.nextSibling
         while (
-          ref !== node && ref !== null && ref !== end &&
+          ref !== top && ref !== null && ref !== end &&
           ref.nodeType === COMMENT
         ) {
           if (!kept.has(ref)) passed.push(ref)
           ref = ref.nextSibling
         }
-        if (ref !== node) {
+        if (ref !== top && previous !== top) {
           into.insertBefore(node, ref)
           list.rebuilt = true
+          top = node
         }
-        list.last = node
+        list.last = top
       }
       if (own > 0) {
         complete(
-          into,
           own < stack.length - 1 ? stack.splice(own, 1)[0]! : stack.pop()!
         )
       }
@@ -563,6 +601,7 @@ const between = (
     child(path, served) {
       bare = undefined
       if (freshDepth > 0) return
+      enter((first) => isOpen(first, path))
       let node = at
       while (node !== null && node !== end && node.nodeType === COMMENT) {
         if (isOpen(node, path)) return
@@ -775,7 +814,8 @@ export const hydrateEffect = <
  * may have added; attributes the view writes still get the view's value. The
  * cost is that server drift there doesn't heal: an attribute or trailing
  * node the server rendered and the client view doesn't stays. Children the
- * element moved, such as into a button it wraps them in, are rebuilt.
+ * element moved into an element it made, such as a button it wraps them in,
+ * are adopted there.
  *
  * An instance the server rendered with its provided Layer ready, whose
  * Layer is still building here, keeps the server's nodes until the Layer is
