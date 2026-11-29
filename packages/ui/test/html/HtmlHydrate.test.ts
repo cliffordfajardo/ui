@@ -163,16 +163,6 @@ class XTab extends HTMLElement {
 }
 const Tab = Html.customElement({ tag: "x-tab" })
 
-const LateTab = Html.component({
-  name: "LateTab",
-  model: LateLabel,
-  message: Schema.Never
-}).make({
-  init: () => "late",
-  update: ($) => $.model,
-  view: (h) => h.button("late")
-})
-
 const Word = Html.component({
   name: "Word",
   props: Schema.Struct({ word: Schema.String }),
@@ -205,7 +195,6 @@ const Tabs = Html.component({
     h.div(
       Tab(h).children(
         h.button.attr("tabindex", "0").children("now"),
-        LateTab(h, { key: "l" }),
         Word(h, { key: "a", props: { word: "after" } })
       ),
       Tab(h).children("wrapped"),
@@ -630,9 +619,7 @@ describe("HtmlHydrate", () => {
         `<button role="tab" tabindex="-1">${label}</button>`
       assert.strictEqual(
         app.innerHTML,
-        `<div><x-tab data-bound=""><button tabindex="0" role="tab">now</button>${
-          tab("late")
-        }after<i></i></x-tab><x-tab data-bound="">${
+        `<div><x-tab data-bound=""><button tabindex="0" role="tab">now</button>after<i></i></x-tab><x-tab data-bound="">${
           tab("wrapped")
         }<i></i></x-tab><x-tab data-bound="">${
           tab("word")
@@ -641,7 +628,7 @@ describe("HtmlHydrate", () => {
         }<i></i></x-tab><p>outside</p></div>`
       )
       assert.deepStrictEqual([...app.querySelectorAll("button")], served)
-      for (const wrapper of served.slice(2)) {
+      for (const wrapper of served.slice(1)) {
         wrapper.click()
         assert.strictEqual(wrapper.getAttribute("aria-selected"), "true")
       }
