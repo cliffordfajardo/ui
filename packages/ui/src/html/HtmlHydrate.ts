@@ -50,6 +50,19 @@ const matches = (node: Node, tag: string | null): boolean =>
     ? node.nodeType === TEXT
     : (node as Element).localName === tag
 
+/** Whether `element` is, or is inside, a defined custom element, which may have added attributes and children of its own. */
+const inDefined = (element: Element): boolean => {
+  const registry = element.ownerDocument.defaultView!.customElements
+  for (
+    let node: Element | null = element;
+    node !== null;
+    node = node.parentElement
+  ) {
+    if (registry.get(node.localName) !== undefined) return true
+  }
+  return false
+}
+
 const emptyValue = (name: string): unknown => name === "value" ? "" : false
 
 /** Input types whose `change` the browser fires when the field loses focus, not when the value changes. */
@@ -204,6 +217,8 @@ interface Building {
   names: Array<string> | undefined
   last: Node | undefined
   readonly rangeDepth: number
+  /** One of the view's children didn't adopt in place, so the rest aren't the element's own. */
+  rebuilt?: true
 }
 
 const between = (
@@ -358,27 +373,31 @@ const between = (
 
   const complete = (
     into: Node,
-    { node, names, last: previous, rangeDepth }: Building
+    { node, names, last: previous, rangeDepth, rebuilt }: Building
   ): void => {
     const element = node as Element
     const inside = parent === element || element.contains(parent)
-    for (
-      let node = previous === undefined
-        ? element.firstChild
-        : previous.nextSibling;
-      node !== null;
-    ) {
-      const following = node.nextSibling
-      element.removeChild(node)
-      node = following
+    // In a defined custom element, nodes after the view's children are the
+    // element's, unless the view's children didn't adopt in place.
+    let defined: boolean | undefined
+    const extra = previous === undefined
+      ? element.firstChild
+      : previous.nextSibling
+    if (extra !== null && (rebuilt || !(defined = inDefined(element)))) {
+      for (let node: ChildNode | null = extra; node !== null;) {
+        const following: ChildNode | null = node.nextSibling
+        element.removeChild(node)
+        node = following
+      }
     }
     if (names !== undefined || propped === element || element.hasAttributes()) {
       const served = element.getAttributeNames()
       if (propped === element || served.length !== (names?.length ?? 0)) {
         for (const name of served) {
-          if (names === undefined || !names.includes(name)) {
-            element.removeAttribute(name)
-          }
+          if (
+            names?.includes(name) !== true &&
+            !(defined ??= inDefined(element))
+          ) element.removeAttribute(name)
         }
       }
     }
@@ -524,7 +543,10 @@ const between = (
           if (!kept.has(ref)) passed.push(ref)
           ref = ref.nextSibling
         }
-        if (ref !== node) into.insertBefore(node, ref)
+        if (ref !== node) {
+          into.insertBefore(node, ref)
+          list.rebuilt = true
+        }
         list.last = node
       }
       if (own > 0) {
@@ -746,6 +768,14 @@ export const hydrateEffect = <
  * rest is built fresh, and an instance the server deferred is built fresh.
  * An instance whose state decodes only asynchronously keeps the server's
  * nodes until it has.
+ *
+ * Custom elements can be defined before hydrating. On adoption, a defined
+ * custom element and the elements inside it keep the attributes the view
+ * doesn't write and the nodes after the view's children, which the element
+ * may have added; attributes the view writes still get the view's value. The
+ * cost is that server drift there doesn't heal: an attribute or trailing
+ * node the server rendered and the client view doesn't stays. Children the
+ * element moved, such as into a button it wraps them in, are rebuilt.
  *
  * An instance the server rendered with its provided Layer ready, whose
  * Layer is still building here, keeps the server's nodes until the Layer is

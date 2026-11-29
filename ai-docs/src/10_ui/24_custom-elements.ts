@@ -91,6 +91,8 @@ export const BrandColor = Html.component({
 // The server renders the tags and their attributes, never their properties,
 // since a property can hold any value. When the page hydrates, the browser
 // host adopts the server's elements and sets the properties on them.
+// The library can be imported before hydrating: the attributes and children
+// a defined element added to the server's HTML stay when it is adopted.
 
 // ---------------------------------------------------------------------------
 // A scene fires the element's event with a typed detail

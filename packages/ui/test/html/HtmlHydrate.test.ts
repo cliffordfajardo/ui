@@ -139,6 +139,60 @@ const renderLate = Effect.fnUntraced(function*<A, E>(
   return [rendered, Deferred.succeed(latch, undefined)] as const
 })
 
+// Like `@ui-sdk/web`'s parts: it marks itself and adds an element of its
+// own, and whenever its children change, wraps them in a button when it has
+// no element child and binds its buttons.
+class XTab extends HTMLElement {
+  connectedCallback() {
+    this.setAttribute("data-bound", "")
+    this.bind()
+    this.append(document.createElement("i"))
+    new MutationObserver(() => this.bind()).observe(this, { childList: true })
+  }
+  bind() {
+    if (this.firstElementChild === null) {
+      const button = document.createElement("button")
+      button.append(...this.childNodes)
+      this.append(button)
+    }
+    for (const child of this.children) {
+      if (child.localName === "button" && !child.hasAttribute("role")) {
+        child.setAttribute("role", "tab")
+        child.setAttribute("tabindex", "-1")
+      }
+    }
+  }
+}
+const Tab = Html.customElement({ tag: "x-tab" })
+
+const LateTab = Html.component({
+  name: "LateTab",
+  model: LateLabel,
+  message: Schema.Never
+}).make({
+  init: () => "late",
+  update: ($) => $.model,
+  view: (h) => h.button("late")
+})
+
+const Tabs = Html.component({
+  name: "Tabs",
+  model: Schema.Null,
+  message: Schema.Never
+}).make({
+  init: () => null,
+  update: ($) => $.model,
+  view: (h) =>
+    h.div(
+      Tab(h).children(
+        h.button.attr("tabindex", "0").children("now"),
+        LateTab(h, { key: "l" })
+      ),
+      Tab(h).children("wrapped"),
+      h.p("outside")
+    )
+})
+
 const submitted = (form: Element): boolean =>
   form.dispatchEvent(
     new Event("submit", { bubbles: true, cancelable: true })
@@ -535,6 +589,28 @@ describe("HtmlHydrate", () => {
         yield* root.adopted
       }).pipe(Effect.scoped))
   })
+
+  it.effect("keeps what a defined custom element added to itself and its children", () =>
+    Effect.gen(function*() {
+      const [rendered, open] = yield* renderLate(
+        HtmlServer.renderToHtml(Tabs, {})
+      )
+      if (customElements.get("x-tab") === undefined) {
+        customElements.define("x-tab", XTab)
+      }
+      const app = yield* container(rendered.html)
+      app.querySelector("p")!.setAttribute("data-drift", "")
+      const [now, late] = app.querySelectorAll("button")
+      yield* HtmlHydrate.hydrateEffect(Tabs, {}, app, rendered.state)
+      yield* open
+      yield* tick
+      assert.strictEqual(
+        app.innerHTML,
+        "<div><x-tab data-bound=\"\"><button tabindex=\"0\" role=\"tab\">now</button><button role=\"tab\" tabindex=\"-1\">late</button><i></i></x-tab><x-tab data-bound=\"\"><button role=\"tab\" tabindex=\"-1\">wrapped</button></x-tab><p>outside</p></div>"
+      )
+      assert.strictEqual(app.querySelector("button"), now)
+      assert.strictEqual(app.querySelectorAll("button")[1], late)
+    }).pipe(Effect.scoped))
 
   describe("forms", () => {
     it.effect("own an adopted form's submissions, as a built one's", () =>
