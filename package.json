@@ -24,7 +24,8 @@
     "ai-docgen:watch": "pnpm ai-docgen --watch",
     "test-types": "tstyche --target '>=5.9'",
     "changeset-version": "changeset version",
-    "changeset-publish": "node scripts/set-strip-internal.mjs && pnpm codemod && pnpm build && changeset publish"
+    "changeset-publish": "node scripts/set-strip-internal.mjs && pnpm codemod && pnpm build && changeset publish",
+    "repro:test": "vitest run --config examples/potential-bugs-examples/vitest.config.ts"
   },
   "devDependencies": {
     "@babel/cli": "^8.1.0",

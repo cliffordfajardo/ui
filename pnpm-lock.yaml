@@ -384,6 +384,25 @@ importers:
         specifier: 0.88.1
         version: 0.88.1(@babel/core@8.1.3)(@types/react@19.3.0)(react@19.3.0)(supports-color@8.1.1)
 
+  examples/potential-bugs-examples:
+    dependencies:
+      '@effect/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      '@effect/ui-kit':
+        specifier: workspace:*
+        version: link:../../packages/ui-kit
+      effect:
+        specifier: ^4.1.6
+        version: 4.1.6
+    devDependencies:
+      '@effect/vitest':
+        specifier: ^4.1.6
+        version: 4.1.6(effect@4.1.6)(vitest@5.1.1)
+      vitest:
+        specifier: ^5.1.1
+        version: 5.1.1(@types/node@26.6.10)(@vitest/coverage-v8@5.1.1)(happy-dom@21.0.4)(vite@8.3.8(@types/node@26.6.10)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
+
   examples/routing:
     dependencies:
       '@effect/ui':
