@@ -1963,6 +1963,466 @@ describe("Query", () => {
     }).pipe(Effect.provide(KeyValueStore.layerMemory))
   })
 
+  const makeRawSignal = (initial = true) => {
+    let current = initial
+    const listeners = new Set<(value: boolean) => void>()
+    const signal: Query.Signal = {
+      get: () => current,
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      }
+    }
+    return {
+      signal,
+      emit: (value: boolean) => {
+        current = value
+        for (const listener of Array.from(listeners)) listener(value)
+      },
+      listenerCount: () => listeners.size
+    }
+  }
+
+  const makeSlowStore = Effect.gen(function*() {
+    const memory = yield* KeyValueStore.KeyValueStore
+    let hold = false
+    let setCalls = 0
+    let inFlight = 0
+    let maxInFlight = 0
+    const pending: Array<{
+      readonly key: string
+      readonly value: string | Uint8Array
+      readonly release: () => void
+    }> = []
+    const store: KeyValueStore.KeyValueStore = {
+      ...memory,
+      set: (key, value) =>
+        Effect.suspend(() => {
+          setCalls++
+          inFlight++
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          if (!hold) {
+            return memory.set(key, value).pipe(
+              Effect.ensuring(Effect.sync(() => {
+                inFlight--
+              }))
+            )
+          }
+          const gate = Latch.makeUnsafe()
+          pending.push({ key, value, release: () => gate.openUnsafe() })
+          return gate.await.pipe(
+            Effect.andThen(memory.set(key, value)),
+            Effect.ensuring(Effect.sync(() => {
+              inFlight--
+            }))
+          )
+        })
+    }
+    const storedValues = Effect.gen(function*() {
+      const keys = yield* memory.keys
+      const out: Array<unknown> = []
+      for (const key of keys) {
+        const raw = yield* memory.get(key)
+        if (raw !== undefined) out.push(JSON.parse(raw).value)
+      }
+      return out
+    })
+    return {
+      layer: Layer.succeed(KeyValueStore.KeyValueStore, store),
+      pending,
+      storedValues,
+      setHold: (next: boolean) => {
+        hold = next
+      },
+      stats: () => ({ setCalls, inFlight, maxInFlight })
+    }
+  }).pipe(Effect.provide(Layer.fresh(KeyValueStore.layerMemory)))
+
+  it.effect("QueryPersistence flushes on visibility hidden regardless of Layer.merge or Layer.provide order with Visibility", () =>
+    Effect.forEach(
+      ["visibility-first", "persistence-first", "provided-above"] as const,
+      (order) => {
+        class GetNote extends Query.Service<GetNote>()(
+          `notes/Order-${order}`,
+          {
+            success: Schema.String,
+            staleTime: 0,
+            persist: true
+          }
+        ) {
+          static readonly layer = this.toLayer(() => Effect.succeed("v1"))
+        }
+        return Effect.gen(function*() {
+          const slow = yield* makeSlowStore
+          const visibility = makeRawSignal(true)
+          const visibilityLayer = Layer.succeed(
+            Query.Visibility,
+            visibility.signal
+          )
+          const persistenceLayer = QueryPersistence.layerKvs({
+            prefix: `order-${order}`,
+            maxAge: "7 days"
+          }).pipe(Layer.provide(slow.layer))
+          const base = Layer.merge(GetNote.layer, Query.layer())
+          const appLayer = order === "visibility-first"
+            ? base.pipe(
+              Layer.provide(Layer.merge(visibilityLayer, persistenceLayer))
+            )
+            : order === "persistence-first"
+            ? base.pipe(
+              Layer.provide(Layer.merge(persistenceLayer, visibilityLayer))
+            )
+            : base.pipe(
+              Layer.provide(persistenceLayer),
+              Layer.provide(visibilityLayer)
+            )
+
+          const scope = yield* Scope.make()
+          const ctx = yield* Layer.buildWithScope(appLayer, scope)
+          yield* GetNote.get({}).pipe(Effect.provideContext(ctx))
+          yield* flush
+          // Debounce timer hasn't fired yet and Scope is still open.
+          assert.strictEqual(slow.stats().setCalls, 0)
+          assert.deepStrictEqual(yield* slow.storedValues, [])
+
+          visibility.emit(false)
+          yield* flush
+          assert.strictEqual(slow.stats().setCalls, 1)
+          assert.deepStrictEqual(yield* slow.storedValues, ["v1"])
+
+          yield* Scope.close(scope, Exit.void)
+        })
+      },
+      { discard: true }
+    ))
+
+  it.effect("QueryPersistence flushes immediately on visibility falling edge before debounce, even while offline", () => {
+    class GetNote extends Query.Service<GetNote>()("notes/OfflineHidden", {
+      success: Schema.String,
+      staleTime: 0,
+      persist: true
+    }) {
+      static readonly layer = this.toLayer(() => Effect.succeed("offline-v1"))
+    }
+    return Effect.gen(function*() {
+      const slow = yield* makeSlowStore
+      const visibility = makeRawSignal(true)
+      const connectivity = makeRawSignal(false)
+      const appLayer = Layer.merge(GetNote.layer, Query.layer()).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(Query.Visibility, visibility.signal),
+            Layer.succeed(Query.Connectivity, connectivity.signal),
+            QueryPersistence.layerKvs({
+              prefix: "offline-hidden",
+              maxAge: "7 days"
+            }).pipe(Layer.provide(slow.layer))
+          )
+        )
+      )
+
+      const scope = yield* Scope.make()
+      const ctx = yield* Layer.buildWithScope(appLayer, scope)
+      yield* GetNote.get({}).pipe(Effect.provideContext(ctx))
+      yield* advance(500)
+      // Halfway through the 1s debounce: nothing written yet.
+      assert.strictEqual(slow.stats().setCalls, 0)
+      assert.deepStrictEqual(yield* slow.storedValues, [])
+
+      // Dropping visibility while offline still flushes immediately with Scope open.
+      visibility.emit(false)
+      yield* flush
+      assert.strictEqual(slow.stats().setCalls, 1)
+      assert.deepStrictEqual(yield* slow.storedValues, ["offline-v1"])
+
+      // Advancing past the original debounce window causes no duplicate write.
+      yield* advance(2000)
+      assert.strictEqual(slow.stats().setCalls, 1)
+
+      yield* Scope.close(scope, Exit.void)
+    })
+  })
+
+  it.effect("QueryPersistence serializes timed and visibility flushes so v1 never overwrites v2", () => {
+    let current = "v1"
+    class GetNote extends Query.Service<GetNote>()("notes/NoStaleOverwrite", {
+      success: Schema.String,
+      staleTime: 0,
+      persist: true
+    }) {
+      static readonly layer = this.toLayer(() => Effect.sync(() => current))
+    }
+    return Effect.gen(function*() {
+      const slow = yield* makeSlowStore
+      slow.setHold(true)
+      const visibility = makeRawSignal(true)
+      const appLayer = Layer.merge(GetNote.layer, Query.layer()).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(Query.Visibility, visibility.signal),
+            QueryPersistence.layerKvs({
+              prefix: "no-stale",
+              maxAge: "7 days"
+            }).pipe(Layer.provide(slow.layer))
+          )
+        )
+      )
+
+      const scope = yield* Scope.make()
+      const ctx = yield* Layer.buildWithScope(appLayer, scope)
+
+      // Save v1 and trigger the 1s timed flush; v1 blocks in the slow store.
+      yield* GetNote.get({}).pipe(Effect.provideContext(ctx))
+      yield* flush
+      assert.strictEqual(slow.pending.length, 0)
+      yield* advance(1000)
+      assert.strictEqual(slow.pending.length, 1)
+      assert.strictEqual(
+        JSON.parse(slow.pending[0]!.value as string).value,
+        "v1"
+      )
+      assert.strictEqual(slow.stats().inFlight, 1)
+
+      // While v1 is still in-flight, save v2 and drop visibility to false.
+      current = "v2"
+      yield* GetNote.get({}).pipe(Effect.provideContext(ctx))
+      visibility.emit(false)
+      yield* flush
+
+      // v2 must wait for v1 to finish (no concurrent overlapping write).
+      assert.strictEqual(slow.pending.length, 1)
+      assert.strictEqual(slow.stats().inFlight, 1)
+      assert.strictEqual(slow.stats().maxInFlight, 1)
+
+      // Release v1: v2 immediately starts writing without waiting for the 1s debounce.
+      slow.pending[0]!.release()
+      yield* flush
+      assert.strictEqual(slow.pending.length, 2)
+      assert.strictEqual(
+        JSON.parse(slow.pending[1]!.value as string).value,
+        "v2"
+      )
+      assert.strictEqual(slow.stats().inFlight, 1)
+      assert.strictEqual(slow.stats().maxInFlight, 1)
+
+      // Release v2: final persisted value is v2, never overwritten by v1.
+      slow.pending[1]!.release()
+      yield* flush
+      assert.deepStrictEqual(yield* slow.storedValues, ["v2"])
+      assert.strictEqual(slow.stats().inFlight, 0)
+      assert.strictEqual(slow.stats().maxInFlight, 1)
+
+      yield* Scope.close(scope, Exit.void)
+    })
+  })
+
+  it.effect("QueryPersistence drains cleanly when timer, visibility drop, and Scope close coincide", () => {
+    let current = "v1"
+    class GetNote extends Query.Service<GetNote>()("notes/CoincideClose", {
+      success: Schema.String,
+      staleTime: 0,
+      persist: true
+    }) {
+      static readonly layer = this.toLayer(() => Effect.sync(() => current))
+    }
+    return Effect.gen(function*() {
+      // Case 1: in-flight timed flush + new dirty entry + visibility drop + Scope close.
+      const slow1 = yield* makeSlowStore
+      slow1.setHold(true)
+      const visibility1 = makeRawSignal(true)
+      const appLayer1 = Layer.merge(GetNote.layer, Query.layer()).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(Query.Visibility, visibility1.signal),
+            QueryPersistence.layerKvs({
+              prefix: "coincide-1",
+              maxAge: "7 days"
+            }).pipe(Layer.provide(slow1.layer))
+          )
+        )
+      )
+      const scope1 = yield* Scope.make()
+      const ctx1 = yield* Layer.buildWithScope(appLayer1, scope1)
+      yield* GetNote.get({}).pipe(Effect.provideContext(ctx1))
+      yield* advance(1000)
+      assert.strictEqual(slow1.pending.length, 1)
+
+      current = "v2"
+      yield* GetNote.get({}).pipe(Effect.provideContext(ctx1))
+      visibility1.emit(false)
+      const close1 = yield* Effect.forkChild(Scope.close(scope1, Exit.void))
+      yield* flush
+
+      // Scope close waits for in-flight v1 and does not start a concurrent write.
+      assert.isUndefined(close1.pollUnsafe())
+      assert.strictEqual(slow1.pending.length, 1)
+      assert.strictEqual(slow1.stats().maxInFlight, 1)
+
+      // Release v1: finalizer drains remaining dirty v2 before Scope exit completes.
+      slow1.pending[0]!.release()
+      yield* flush
+      assert.strictEqual(slow1.pending.length, 2)
+      assert.strictEqual(
+        JSON.parse(slow1.pending[1]!.value as string).value,
+        "v2"
+      )
+      assert.isUndefined(close1.pollUnsafe())
+      assert.strictEqual(slow1.stats().maxInFlight, 1)
+
+      slow1.pending[1]!.release()
+      yield* Fiber.join(close1)
+      assert.deepStrictEqual(yield* slow1.storedValues, ["v2"])
+      assert.strictEqual(slow1.stats().inFlight, 0)
+      assert.strictEqual(slow1.stats().maxInFlight, 1)
+
+      // Case 2: timer firing + visibility drop + Scope close coinciding at the 1s boundary.
+      const slow2 = yield* makeSlowStore
+      slow2.setHold(true)
+      const visibility2 = makeRawSignal(true)
+      const appLayer2 = Layer.merge(GetNote.layer, Query.layer()).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(Query.Visibility, visibility2.signal),
+            QueryPersistence.layerKvs({
+              prefix: "coincide-2",
+              maxAge: "7 days"
+            }).pipe(Layer.provide(slow2.layer))
+          )
+        )
+      )
+      const scope2 = yield* Scope.make()
+      const ctx2 = yield* Layer.buildWithScope(appLayer2, scope2)
+      current = "v3"
+      yield* GetNote.get({}).pipe(Effect.provideContext(ctx2))
+      yield* flush
+      visibility2.emit(false)
+      yield* TestClock.adjust(1000)
+      const close2 = yield* Effect.forkChild(Scope.close(scope2, Exit.void))
+      yield* flush
+      assert.strictEqual(slow2.pending.length, 1)
+      assert.strictEqual(
+        JSON.parse(slow2.pending[0]!.value as string).value,
+        "v3"
+      )
+      assert.isUndefined(close2.pollUnsafe())
+      slow2.pending[0]!.release()
+      yield* Fiber.join(close2)
+      assert.deepStrictEqual(yield* slow2.storedValues, ["v3"])
+      assert.strictEqual(slow2.stats().setCalls, 1)
+      assert.strictEqual(slow2.stats().maxInFlight, 1)
+    })
+  })
+
+  it.effect("QueryPersistence ignores duplicate false and default visibility, and cleans up shared subscriptions on cache close", () => {
+    let current = "v1"
+    class GetNote extends Query.Service<GetNote>()("notes/ControlsCleanup", {
+      success: Schema.String,
+      staleTime: 0,
+      persist: true
+    }) {
+      static readonly layer = this.toLayer(() => Effect.sync(() => current))
+    }
+    return Effect.gen(function*() {
+      // Duplicate false emissions (e.g. iOS inactive -> background) do not trigger spurious flushes.
+      const slowDup = yield* makeSlowStore
+      const visibility = makeRawSignal(true)
+      const dupLayer = Layer.merge(GetNote.layer, Query.layer()).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(Query.Visibility, visibility.signal),
+            QueryPersistence.layerKvs({
+              prefix: "dup-false",
+              maxAge: "7 days"
+            }).pipe(Layer.provide(slowDup.layer))
+          )
+        )
+      )
+      const dupScope = yield* Scope.make()
+      const dupCtx = yield* Layer.buildWithScope(dupLayer, dupScope)
+      yield* GetNote.get({}).pipe(Effect.provideContext(dupCtx))
+      yield* flush
+      visibility.emit(false)
+      yield* flush
+      assert.strictEqual(slowDup.stats().setCalls, 1)
+
+      current = "v2"
+      yield* GetNote.get({}).pipe(Effect.provideContext(dupCtx))
+      yield* flush
+      // Second false emission is not a falling edge: must wait for the 1s debounce.
+      visibility.emit(false)
+      yield* flush
+      assert.strictEqual(slowDup.stats().setCalls, 1)
+      yield* advance(1000)
+      assert.strictEqual(slowDup.stats().setCalls, 2)
+      yield* Scope.close(dupScope, Exit.void)
+
+      // Default alwaysTrue Visibility causes no early flush before the 1s debounce.
+      const slowDefault = yield* makeSlowStore
+      const defaultLayer = Layer.merge(GetNote.layer, Query.layer()).pipe(
+        Layer.provide(
+          QueryPersistence.layerKvs({
+            prefix: "default-vis",
+            maxAge: "7 days"
+          }).pipe(Layer.provide(slowDefault.layer))
+        )
+      )
+      const defaultScope = yield* Scope.make()
+      const defaultCtx = yield* Layer.buildWithScope(defaultLayer, defaultScope)
+      yield* GetNote.get({}).pipe(Effect.provideContext(defaultCtx))
+      yield* advance(500)
+      assert.strictEqual(slowDefault.stats().setCalls, 0)
+      yield* advance(500)
+      assert.strictEqual(slowDefault.stats().setCalls, 1)
+      yield* Scope.close(defaultScope, Exit.void)
+
+      // Shared persistence layer across two caches: closing each cache removes its visibility listener.
+      const slowShared = yield* makeSlowStore
+      const sharedVis = makeRawSignal(true)
+      const sharedScope = yield* Scope.make()
+      const sharedCtx = yield* Layer.buildWithScope(
+        Layer.mergeAll(
+          GetNote.layer,
+          Layer.succeed(Query.Visibility, sharedVis.signal),
+          QueryPersistence.layerKvs({
+            prefix: "shared-vis",
+            maxAge: "7 days"
+          }).pipe(Layer.provide(slowShared.layer))
+        ),
+        sharedScope
+      )
+      const cacheScope1 = yield* Scope.make()
+      const cacheScope2 = yield* Scope.make()
+      const cacheCtx1 = yield* Layer.buildWithScope(Query.layer(), cacheScope1)
+        .pipe(Effect.provideContext(sharedCtx))
+      const cacheCtx2 = yield* Layer.buildWithScope(Query.layer(), cacheScope2)
+        .pipe(Effect.provideContext(sharedCtx))
+      assert.strictEqual(sharedVis.listenerCount(), 2)
+
+      yield* Scope.close(cacheScope1, Exit.void)
+      assert.strictEqual(sharedVis.listenerCount(), 1)
+
+      // The surviving cache still flushes the shared persistence on visibility hidden.
+      current = "from-cache-2"
+      yield* GetNote.get({}).pipe(
+        Effect.provideContext(sharedCtx),
+        Effect.provideContext(cacheCtx2)
+      )
+      yield* flush
+      assert.strictEqual(slowShared.stats().setCalls, 0)
+      sharedVis.emit(false)
+      yield* flush
+      assert.strictEqual(slowShared.stats().setCalls, 1)
+      assert.deepStrictEqual(yield* slowShared.storedValues, ["from-cache-2"])
+
+      yield* Scope.close(cacheScope2, Exit.void)
+      assert.strictEqual(sharedVis.listenerCount(), 0)
+      assert.isDefined(cacheCtx1)
+      yield* Scope.close(sharedScope, Exit.void)
+    })
+  })
+
   it.effect("reactivityKeys invalidates matching entries before staleTime without affecting other keys", () => {
     const { GetUser, db, provide } = makeUsers({
       staleTime: "1 minute",

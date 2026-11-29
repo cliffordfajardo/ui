@@ -6,7 +6,8 @@
  * `get` reads the state, `onChange` is a Subscription that sends it when it
  * starts and on each change, and `changes` is a Stream of the changes.
  * `layerVisibility` makes `Query.Visibility` follow it, so queries refetch
- * when the app comes back to the foreground.
+ * when the app comes back to the foreground and `QueryPersistence` flushes
+ * dirty entries when it leaves it.
  *
  * Off a device the state is `"active"`.
  *

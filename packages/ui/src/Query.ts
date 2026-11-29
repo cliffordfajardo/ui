@@ -1676,8 +1676,9 @@ export interface Signal {
  *
  * When it goes from false to true, and `Connectivity` is true as well, the
  * cache refetches every watched entry that is stale or whose interval elapsed
- * meanwhile. While it's false, intervals don't fire. The cache reads it once,
- * when it's built.
+ * meanwhile. When it goes from true to false, any `QueryPersistence` backend
+ * flushes pending writes immediately. While it's false, intervals don't fire.
+ * The cache reads it once, when it's built.
  *
  * @stability experimental
  * @category references
@@ -7008,17 +7009,27 @@ const buildCache = (
   }
   const listen = (
     signal: Signal,
-    trigger: "visibility" | "connectivity"
+    trigger: "visibility" | "connectivity",
+    onFall?: () => void
   ): () => void => {
     let last = signal.get()
     return signal.subscribe((value) => {
       const was = last
       last = value
-      if (disposed || settleOnce || was || !value || paused()) return
+      if (disposed || settleOnce) return
+      if (was && !value) {
+        onFall?.()
+        return
+      }
+      if (was || !value || paused()) return
       edgePass(trigger)
     })
   }
-  const offVisibility = listen(visibility, "visibility")
+  const offVisibility = listen(
+    visibility,
+    "visibility",
+    persistence?.flush
+  )
   const offConnectivity = listen(connectivity, "connectivity")
 
   // -- the service ------------------------------------------------------------

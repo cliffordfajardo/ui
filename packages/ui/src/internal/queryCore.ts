@@ -359,6 +359,8 @@ export interface Persistence {
     result: AsyncResult.AsyncResult<any, any>,
     report: (problem: Query.Problem.Any) => void
   ) => void
+  /** Flushes dirty entries ahead of the debounce timer (e.g. when visibility drops). */
+  readonly flush?: (() => void) | undefined
 }
 
 /** @internal */
