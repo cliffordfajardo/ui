@@ -1682,55 +1682,45 @@ export interface SettableSignal extends Signal {
 
 /**
  * Creates a `SettableSignal`, defaulting to `true`, for custom host `Layer`s
- * and tests.
+ * and app-controlled signals.
  *
  * **When to use**
  *
- * Use to provide `Visibility` or `Connectivity` from a host API (such as
- * React Native's `NetInfo`, `expo-network`, or an app-level offline toggle)
- * without reimplementing signal dispatch.
+ * Use to provide `Visibility` or `Connectivity` from a custom host API (such
+ * as React Native's `NetInfo` or `expo-network`) or an app-controlled state
+ * source without reimplementing signal dispatch.
  *
  * **Details**
  *
- * `set` ignores calls that do not change the current value. Re-entrant `set`
- * calls from inside a listener are queued and delivered in order. Listeners
- * unsubscribed mid-dispatch are not called. If a listener throws, `set`
- * rethrows the error to its caller and still delivers subsequent changes.
+ * `set` ignores calls that do not change the current value. Calls while no
+ * listener is subscribed update the value read by `get` without replaying on
+ * the next `subscribe`. Re-entrant `set` calls from inside a listener are
+ * queued and delivered in order, and listeners unsubscribed mid-dispatch are
+ * not called. A listener's throw is rethrown in a microtask so remaining
+ * listeners and queued transitions still run.
  *
- * **Example** (Providing `Connectivity` from a host event source)
+ * When adapting a host API whose initial state resolves asynchronously, guard
+ * the initial read so an earlier live event is not overwritten by a stale
+ * snapshot.
+ *
+ * **Example** (Providing a controllable `Connectivity` layer)
  *
  * ```ts import.meta.vitest
  * import { Effect, Layer } from "effect"
  * import { Query } from "@effect/ui"
  *
- * const listeners = new Set<(online: boolean) => void>()
- * const subscribeNetwork = (listener: (online: boolean) => void) => {
- *   listeners.add(listener)
- *   return () => {
- *     listeners.delete(listener)
- *   }
- * }
- *
- * const ConnectivityLayer = Layer.effect(
- *   Query.Connectivity,
- *   Effect.acquireRelease(
- *     Effect.sync(() => {
- *       const signal = Query.makeSignal(true)
- *       const unsubscribe = subscribeNetwork(signal.set)
- *       return { signal, unsubscribe }
- *     }),
- *     ({ unsubscribe }) => Effect.sync(unsubscribe)
- *   ).pipe(Effect.map(({ signal }) => signal))
- * )
+ * const connectivity = Query.makeSignal(true)
+ * const ConnectivityLayer = Layer.succeed(Query.Connectivity, connectivity)
  *
  * const program = Effect.gen(function*() {
- *   const connectivity = yield* Query.Connectivity
+ *   const signal = yield* Query.Connectivity
  *   const seen: Array<boolean> = []
- *   const off = connectivity.subscribe((online) => seen.push(online))
- *   for (const listener of listeners) listener(false)
- *   for (const listener of listeners) listener(true)
+ *   const off = signal.subscribe((online) => seen.push(online))
+ *   connectivity.set(false)
+ *   connectivity.set(false)
+ *   connectivity.set(true)
  *   off()
- *   return [connectivity.get(), seen]
+ *   return [signal.get(), seen]
  * }).pipe(Effect.provide(ConnectivityLayer))
  *
  * await Effect.runPromise(program) // => [true, [false, true]]
@@ -1740,8 +1730,8 @@ export interface SettableSignal extends Signal {
  * @category constructors
  * @since 0.1.0
  */
-export const makeSignal: (initial?: boolean) => SettableSignal =
-  queryCore.makeSignal
+export const makeSignal = (initial = true): SettableSignal =>
+  queryCore.makeSignal(initial)
 
 /**
  * Whether the host is visible, such as a browser tab in the foreground.
