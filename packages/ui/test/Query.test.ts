@@ -1,5 +1,5 @@
 import { Query, QueryPersistence } from "@effect/ui"
-import { TestQuery } from "@effect/ui/testing"
+import { TestHost, TestQuery } from "@effect/ui/testing"
 import { assert, describe, it } from "@effect/vitest"
 import {
   Cause,
@@ -20,6 +20,7 @@ import type { Duration } from "effect"
 import { KeyValueStore } from "effect/persistence"
 import { AsyncResult, Reactivity } from "effect/reactivity"
 import { TestClock } from "effect/testing"
+import { vi } from "vitest"
 
 const User = Schema.Struct({ id: Schema.String, name: Schema.String })
 type User = typeof User.Type
@@ -127,16 +128,201 @@ const triggers = Effect.map(
 )
 
 describe("Query", () => {
-  it("makeSignal's set throws a listener's error to its caller, and the next set still delivers", () => {
+  describe("makeSignal", { concurrent: false }, () => {
+    it("isolates a throwing listener in a microtask so other subscribers and queued transitions still run", async () => {
+      const signal = Query.makeSignal(true)
+      const seen: Array<boolean> = []
+      const failure = new Error("listener failed")
+      const reported: Array<unknown> = []
+      const queue = globalThis.queueMicrotask
+      vi.stubGlobal("queueMicrotask", (task: () => void) =>
+        queue(() => {
+          try {
+            task()
+          } catch (error) {
+            reported.push(error)
+          }
+        }))
+      try {
+        signal.subscribe((value) => {
+          if (!value) {
+            signal.set(true)
+            throw failure
+          }
+        })
+        signal.subscribe((value) => seen.push(value))
+
+        signal.set(false)
+        assert.isTrue(signal.get())
+        assert.deepStrictEqual(seen, [false, true])
+
+        await Promise.resolve()
+        assert.deepStrictEqual(reported, [failure])
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    })
+
+    it.effect("a throwing subscriber ahead of a cache does not prevent Query.makeSignal reconnect refetches", () => {
+      const connectivity = Query.makeSignal(true)
+      const failure = new Error("other subscriber failed")
+      const reported: Array<unknown> = []
+      const queue = globalThis.queueMicrotask
+      const { GetUser, db } = makeUsers({ staleTime: "30 seconds" })
+      const layer = Layer.merge(
+        GetUser.layer,
+        Query.layer().pipe(
+          Layer.provide(Layer.succeed(Query.Connectivity, connectivity))
+        )
+      )
+      return Effect.acquireUseRelease(
+        Effect.sync(() => {
+          vi.stubGlobal("queueMicrotask", (task: () => void) =>
+            queue(() => {
+              try {
+                task()
+              } catch (error) {
+                reported.push(error)
+              }
+            }))
+          return connectivity.subscribe((online) => {
+            if (!online) throw failure
+          })
+        }),
+        () =>
+          Effect.gen(function*() {
+            const watcher = yield* watch(GetUser.changes({ id: "1" }))
+            yield* advance(10)
+            assert.strictEqual(db.calls, 1)
+
+            yield* advance("31 seconds")
+            connectivity.set(false)
+            db.name = "Bea"
+            connectivity.set(true)
+            yield* advance(10)
+            assert.strictEqual(db.calls, 2)
+            assert.deepStrictEqual(watcher.seen, ["Ann", "Ann waiting", "Bea"])
+            assert.deepStrictEqual(reported, [failure])
+          }).pipe(Effect.provide(layer)),
+        (offThrowing) =>
+          Effect.sync(() => {
+            offThrowing()
+            vi.unstubAllGlobals()
+          })
+      )
+    })
+  })
+
+  it.effect("TestHost's internal test signal rethrows a listener's error and still delivers the next transition", () =>
+    Effect.gen(function*() {
+      const host = yield* TestHost.TestHost
+      const seen: Array<boolean> = []
+      const offA = host.connectivity.subscribe((value) => {
+        if (!value) throw new Error("listener failed")
+      })
+      const offB = host.connectivity.subscribe((value) => seen.push(value))
+      try {
+        assert.throws(() => host.connectivity.set(false), "listener failed")
+        host.connectivity.set(true)
+        assert.deepStrictEqual(seen, [true])
+      } finally {
+        offA()
+        offB()
+      }
+    }).pipe(Effect.provide(TestHost.layer())))
+
+  it("makeSignal defaults to true, accepts an explicit initial value, deduplicates, and does not replay idle sets", () => {
+    const defaultSignal = Query.makeSignal()
+    assert.isTrue(defaultSignal.get())
+
+    const signal = Query.makeSignal(false)
+    assert.isFalse(signal.get())
+
+    // Updates made while unsubscribed are read by get() and not replayed on subscribe().
+    signal.set(true)
+    assert.isTrue(signal.get())
+
+    const seen: Array<boolean> = []
+    const off = signal.subscribe((value) => seen.push(value))
+    assert.deepStrictEqual(seen, [])
+
+    signal.set(true)
+    assert.deepStrictEqual(seen, [])
+
+    signal.set(false)
+    signal.set(false)
+    assert.isFalse(signal.get())
+    assert.deepStrictEqual(seen, [false])
+
+    off()
+    signal.set(true)
+    assert.isTrue(signal.get())
+    assert.deepStrictEqual(seen, [false])
+
+    const seenAfterIdle: Array<boolean> = []
+    const offAgain = signal.subscribe((value) => seenAfterIdle.push(value))
+    assert.deepStrictEqual(seenAfterIdle, [])
+    signal.set(false)
+    assert.deepStrictEqual(seenAfterIdle, [false])
+    offAgain()
+  })
+
+  it("makeSignal queues re-entrant set calls from a listener and delivers transitions in order", () => {
+    const signal = Query.makeSignal(true)
+    const log: Array<string> = []
+
+    signal.subscribe((value) => {
+      log.push(`a:${value}`)
+      if (!value) signal.set(true)
+    })
+    signal.subscribe((value) => {
+      log.push(`b:${value}`)
+    })
+
+    signal.set(false)
+    assert.isTrue(signal.get())
+    assert.deepStrictEqual(log, ["a:false", "b:false", "a:true", "b:true"])
+  })
+
+  it("makeSignal does not deliver to a listener unsubscribed mid-dispatch", () => {
     const signal = Query.makeSignal(true)
     const seen: Array<boolean> = []
-    signal.subscribe((value) => {
-      if (!value) throw new Error("listener failed")
+    let offSecond = () => {}
+
+    signal.subscribe(() => {
+      offSecond()
     })
-    signal.subscribe((value) => seen.push(value))
-    assert.throws(() => signal.set(false), "listener failed")
-    signal.set(true)
-    assert.deepStrictEqual(seen, [true])
+    offSecond = signal.subscribe((value) => {
+      seen.push(value)
+    })
+
+    signal.set(false)
+    assert.deepStrictEqual(seen, [])
+  })
+
+  it.effect("makeSignal can provide Query.Connectivity in a Layer", () => {
+    const connectivity = Query.makeSignal(false)
+    const { GetUser, db } = makeUsers({ staleTime: "30 seconds" })
+    const layer = Layer.merge(
+      GetUser.layer,
+      Query.layer().pipe(
+        Layer.provide(Layer.succeed(Query.Connectivity, connectivity))
+      )
+    )
+    return Effect.gen(function*() {
+      const watcher = yield* watch(GetUser.changes({ id: "1" }))
+      yield* advance(10)
+      assert.strictEqual(db.calls, 1)
+
+      yield* advance("31 seconds")
+      assert.strictEqual(db.calls, 1)
+
+      db.name = "Bea"
+      connectivity.set(true)
+      yield* advance(10)
+      assert.strictEqual(db.calls, 2)
+      assert.deepStrictEqual(watcher.seen, ["Ann", "Ann waiting", "Bea"])
+    }).pipe(Effect.provide(layer))
   })
 
   it.effect("only the zero-to-one watcher transition fetches, and watchers share the fetch", () => {

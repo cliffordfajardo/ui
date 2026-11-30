@@ -40,6 +40,7 @@ import type * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import type * as AsyncResult from "effect/reactivity/AsyncResult"
+import * as queryCore from "../internal/queryCore.ts"
 import * as Query from "../Query.ts"
 
 /**
@@ -188,8 +189,8 @@ export const layer = (options?: {
 }): Layer.Layer<TestQuery | Query.Cache> => {
   const cacheLayer = Query.layer(options)
   return Layer.unwrap(Effect.sync(() => {
-    const visibility = Query.makeSignal(true)
-    const connectivity = Query.makeSignal(true)
+    const visibility = queryCore.makeTestSignal(true)
+    const connectivity = queryCore.makeTestSignal(true)
     let problems: Array<Query.Problem.Any> = []
     const fetches: Array<Fetch> = []
     const harness = Layer.effect(
