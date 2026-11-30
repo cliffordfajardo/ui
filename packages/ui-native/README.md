@@ -79,6 +79,50 @@ React Native doesn't load the `expo` package itself: an app that doesn't import 
 
 Networking globals are opt-in, so apps that don't make requests don't bundle React Native's XHR stack. If your app uses `fetch` or `FetchHttpClient`, add `import "@effect/ui-native/networking"` to the entry module.
 
+## Storage and third-party native modules
+
+`Native.Device` is for React Native's core modules and events. Wrap third-party storage and native capability packages (Expo modules, Nitro modules, or React Native community libraries) as Effect services and Layers instead, with in-memory or fake Layers for `Play` and `NativeVitest` tests.
+
+- **Key-value and SQL storage.** Adapt a native key-value library (MMKV, AsyncStorage, SecureStore) into `KeyValueStore` with `KeyValueStore.makeStringOnly` (or `KeyValueStore.make`) and pass it to `QueryPersistence.layerKvs` from `@effect/ui`. For SQLite, provide an `effect/sql/SqlClient` Layer backed by your native driver. In tests, swap in `KeyValueStore.layerMemory`.
+- **Background flushing.** Combine `AppState.layerVisibility` with `QueryPersistence.layerKvs` on your mount. Because the Query cache resolves `Query.Visibility` and `QueryPersistence` together from its context, `Layer.merge` and `Layer.provide` order do not matter: when the app leaves `"active"`, dirty persisted entries flush immediately ahead of the 1-second debounce timer (including while offline), serialized through a single writer so newer saves are never overwritten by an older in-flight write.
+
+```ts
+import { QueryPersistence } from "@effect/ui"
+import { AppState } from "@effect/ui-native/kit"
+import * as NativeApp from "@effect/ui-native/NativeApp"
+import { Context, Effect, Layer } from "effect"
+import { App } from "./App.ts"
+import { mmkvLayer } from "./storage.ts"
+
+class Haptics extends Context.Service<Haptics, {
+  readonly impact: Effect.Effect<void>
+}>()("Haptics") {
+  static readonly layerTest = Layer.succeed(this, { impact: Effect.void })
+}
+
+const persistence = QueryPersistence.layerKvs({
+  prefix: "app",
+  maxAge: "7 days"
+}).pipe(Layer.provide(mmkvLayer))
+
+NativeApp.register(
+  NativeApp.mount(App, {}).pipe(
+    Layer.provide(Layer.merge(AppState.layerVisibility, persistence))
+  )
+)
+```
+
+In `Play` tests, provide `KeyValueStore.layerMemory` under `QueryPersistence.layerKvs` and `Haptics.layerTest` alongside `TestDevice.layer("ios")`.
+
+- **Auditing release bundles for React.** `NativeMetro.withEffectUi` leaves native packages external to Vite pre-bundling (`react-native`, `expo`, their scoped/prefixed packages, and anything in `external`), so Vite's output alone won't tell you if a third-party module imports `react`. After adding a third-party package, inspect the final Metro production bundle and its source map rather than only the Vite pre-bundle:
+
+```sh
+npx expo export --platform android --no-bytecode --source-maps --output-dir dist/js
+grep -n "node_modules/react/" dist/js/_expo/static/js/android/*.map
+```
+
+Prefer pure-native entry points (or Nitro/Expo modules that don't re-export React hooks/components from their root entry) so the final Metro bundle stays React-free.
+
 ## Routing
 
 `NativeRouter.layer({ routes, prefixes })` provides the `Router` and its Commands, as `BrowserRouter` does in the browser, on a history kept in memory. The root holds the stack of entries up to the current one and draws it with the kit's `Stack`:

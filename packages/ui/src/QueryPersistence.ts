@@ -15,7 +15,8 @@
  *   `previousSuccess` (including fetches that fail before hydration adoption).
  * - Fetches, Command `writes`, and infinite query `loadMore`/`reset` are saved;
  *   optimistic patches and Failures are not. Writes flush at most once per
- *   second and once on Scope close.
+ *   second, immediately when `Query.Visibility` drops to `false` (or settles
+ *   while already `false`), and once on Scope close.
  *
  * **Gotchas**
  *
@@ -192,32 +193,48 @@ export const layerKvs = (options: {
 
       /** The keys the store is behind on, each with the report of its failed write. */
       const dirty = new Map<string, () => void>()
-      const latch = Latch.makeUnsafe()
-      const flush = Effect.suspend(() => {
-        const writes = Array.from(dirty)
+      const pending = Latch.makeUnsafe()
+      const immediate = Latch.makeUnsafe()
+      const flushOnce = Effect.suspend(() => {
+        immediate.closeUnsafe()
+        if (dirty.size === 0) {
+          pending.closeUnsafe()
+          return Effect.void
+        }
+        const writes = Array.from(
+          dirty,
+          ([key, onFailure]) => [key, saved.get(key), onFailure] as const
+        )
         dirty.clear()
-        latch.closeUnsafe()
+        pending.closeUnsafe()
         return Effect.forEach(
           writes,
-          ([key, onFailure]) => {
-            const entry = saved.get(key)
-            return entry === undefined
+          ([key, entry, onFailure]) =>
+            entry === undefined
               ? Effect.ignore(store.remove(key))
               : Effect.try(() => JSON.stringify(entry)).pipe(
                 Effect.flatMap((text) => store.set(key, text)),
                 Effect.catch(() => Effect.sync(onFailure))
-              )
-          },
+              ),
           { concurrency: "unbounded", discard: true }
         )
       })
-      // Added before the fiber, so it runs after the fiber's interruption: what is left goes out once.
-      yield* Effect.addFinalizer(() => flush)
-      yield* latch.await.pipe(
-        Effect.andThen(Effect.sleep(1000)),
-        Effect.andThen(Effect.uninterruptible(flush)),
+      const waitDebounce = Effect.suspend(() =>
+        immediate.isOpen()
+          ? Effect.void
+          : Effect.raceFirst(immediate.await, Effect.sleep(1000))
+      )
+      const drain: Effect.Effect<void> = Effect.suspend(() =>
+        dirty.size === 0 ? Effect.void : Effect.andThen(flushOnce, drain)
+      )
+      // Added before the fiber, so it runs after the fiber's interruption:
+      // any in-flight flush finishes first, then remaining dirt drains cleanly.
+      yield* Effect.addFinalizer(() => drain)
+      yield* pending.await.pipe(
+        Effect.andThen(waitDebounce),
+        Effect.andThen(Effect.uninterruptible(flushOnce)),
         Effect.forever,
-        Effect.forkScoped
+        Effect.forkScoped({ startImmediately: true })
       )
 
       const persistence: queryCore.Persistence = {
@@ -232,11 +249,11 @@ export const layerKvs = (options: {
           } catch {
             saved.delete(key)
             dirty.set(key, constVoid)
-            latch.openUnsafe()
+            pending.openUnsafe()
             return undefined
           }
         },
-        save: (def, argsKey, result, report) => {
+        save: (def, argsKey, result, report, immediateFlush) => {
           if (result._tag !== "Success" || !persisted(def)) return
           let value: unknown
           try {
@@ -252,7 +269,11 @@ export const layerKvs = (options: {
             savedAt: clock.currentTimeMillisUnsafe()
           })
           dirty.set(key, () => report(failed(def.name, "write")))
-          latch.openUnsafe()
+          if (immediateFlush) immediate.openUnsafe()
+          pending.openUnsafe()
+        },
+        flush: () => {
+          if (dirty.size > 0) immediate.openUnsafe()
         }
       }
       return persistence
