@@ -198,6 +198,18 @@ describe("Query", () => {
     expect(GetUser.error).type.toBe<typeof NotFound>()
     expect(Count.args).type.toBe<Schema.String>()
   })
+
+  it("makeSignal returns a SettableSignal assignable to Signal", () => {
+    const signal = Query.makeSignal()
+    expect(signal).type.toBe<Query.SettableSignal>()
+    expect(signal).type.toBeAssignableTo<Query.Signal>()
+    expect(Query.makeSignal).type.toBeCallableWith()
+    expect(Query.makeSignal).type.toBeCallableWith(false)
+    expect(Query.makeSignal).type.not.toBeCallableWith("true")
+    expect(Layer.succeed(Query.Connectivity, signal)).type.toBe<
+      Layer.Layer<never>
+    >()
+  })
 })
 
 const Page = Schema.Struct({

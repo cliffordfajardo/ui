@@ -139,6 +139,88 @@ describe("Query", () => {
     assert.deepStrictEqual(seen, [true])
   })
 
+  it("makeSignal defaults to true, accepts an explicit initial value, and deduplicates unchanged values", () => {
+    const defaultSignal = Query.makeSignal()
+    assert.isTrue(defaultSignal.get())
+
+    const signal = Query.makeSignal(false)
+    assert.isFalse(signal.get())
+
+    const seen: Array<boolean> = []
+    const off = signal.subscribe((value) => seen.push(value))
+
+    signal.set(false)
+    assert.deepStrictEqual(seen, [])
+
+    signal.set(true)
+    signal.set(true)
+    assert.isTrue(signal.get())
+    assert.deepStrictEqual(seen, [true])
+
+    off()
+    signal.set(false)
+    assert.isFalse(signal.get())
+    assert.deepStrictEqual(seen, [true])
+  })
+
+  it("makeSignal queues re-entrant set calls from a listener and delivers transitions in order", () => {
+    const signal = Query.makeSignal(true)
+    const log: Array<string> = []
+
+    signal.subscribe((value) => {
+      log.push(`a:${value}`)
+      if (!value) signal.set(true)
+    })
+    signal.subscribe((value) => {
+      log.push(`b:${value}`)
+    })
+
+    signal.set(false)
+    assert.isTrue(signal.get())
+    assert.deepStrictEqual(log, ["a:false", "b:false", "a:true", "b:true"])
+  })
+
+  it("makeSignal does not deliver to a listener unsubscribed mid-dispatch", () => {
+    const signal = Query.makeSignal(true)
+    const seen: Array<boolean> = []
+    let offSecond = () => {}
+
+    signal.subscribe(() => {
+      offSecond()
+    })
+    offSecond = signal.subscribe((value) => {
+      seen.push(value)
+    })
+
+    signal.set(false)
+    assert.deepStrictEqual(seen, [])
+  })
+
+  it.effect("makeSignal can provide Query.Connectivity in a Layer", () => {
+    const connectivity = Query.makeSignal(false)
+    const { GetUser, db } = makeUsers({ staleTime: "30 seconds" })
+    const layer = Layer.merge(
+      GetUser.layer,
+      Query.layer().pipe(
+        Layer.provide(Layer.succeed(Query.Connectivity, connectivity))
+      )
+    )
+    return Effect.gen(function*() {
+      const watcher = yield* watch(GetUser.changes({ id: "1" }))
+      yield* advance(10)
+      assert.strictEqual(db.calls, 1)
+
+      yield* advance("31 seconds")
+      assert.strictEqual(db.calls, 1)
+
+      db.name = "Bea"
+      connectivity.set(true)
+      yield* advance(10)
+      assert.strictEqual(db.calls, 2)
+      assert.deepStrictEqual(watcher.seen, ["Ann", "Ann waiting", "Bea"])
+    }).pipe(Effect.provide(layer))
+  })
+
   it.effect("only the zero-to-one watcher transition fetches, and watchers share the fetch", () => {
     const { GetUser, db, provide } = makeUsers({ staleTime: "30 seconds" })
     return Effect.gen(function*() {

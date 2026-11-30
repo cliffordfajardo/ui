@@ -1669,6 +1669,81 @@ export interface Signal {
 }
 
 /**
+ * A `Signal` whose current value can be updated imperatively with `set`.
+ *
+ * @stability experimental
+ * @category models
+ * @since 0.1.0
+ */
+export interface SettableSignal extends Signal {
+  /** Sets the current value and notifies subscribers if it changed. */
+  readonly set: (value: boolean) => void
+}
+
+/**
+ * Creates a `SettableSignal`, defaulting to `true`, for custom host `Layer`s
+ * and tests.
+ *
+ * **When to use**
+ *
+ * Use to provide `Visibility` or `Connectivity` from a host API (such as
+ * React Native's `NetInfo`, `expo-network`, or an app-level offline toggle)
+ * without reimplementing signal dispatch.
+ *
+ * **Details**
+ *
+ * `set` ignores calls that do not change the current value. Re-entrant `set`
+ * calls from inside a listener are queued and delivered in order. Listeners
+ * unsubscribed mid-dispatch are not called. If a listener throws, `set`
+ * rethrows the error to its caller and still delivers subsequent changes.
+ *
+ * **Example** (Providing `Connectivity` from a host event source)
+ *
+ * ```ts import.meta.vitest
+ * import { Effect, Layer } from "effect"
+ * import { Query } from "@effect/ui"
+ *
+ * const listeners = new Set<(online: boolean) => void>()
+ * const subscribeNetwork = (listener: (online: boolean) => void) => {
+ *   listeners.add(listener)
+ *   return () => {
+ *     listeners.delete(listener)
+ *   }
+ * }
+ *
+ * const ConnectivityLayer = Layer.effect(
+ *   Query.Connectivity,
+ *   Effect.acquireRelease(
+ *     Effect.sync(() => {
+ *       const signal = Query.makeSignal(true)
+ *       const unsubscribe = subscribeNetwork(signal.set)
+ *       return { signal, unsubscribe }
+ *     }),
+ *     ({ unsubscribe }) => Effect.sync(unsubscribe)
+ *   ).pipe(Effect.map(({ signal }) => signal))
+ * )
+ *
+ * const program = Effect.gen(function*() {
+ *   const connectivity = yield* Query.Connectivity
+ *   const seen: Array<boolean> = []
+ *   const off = connectivity.subscribe((online) => seen.push(online))
+ *   for (const listener of listeners) listener(false)
+ *   for (const listener of listeners) listener(true)
+ *   off()
+ *   return [connectivity.get(), seen]
+ * }).pipe(Effect.provide(ConnectivityLayer))
+ *
+ * await Effect.runPromise(program) // => [true, [false, true]]
+ * ```
+ *
+ * @stability experimental
+ * @category constructors
+ * @since 0.1.0
+ */
+export const makeSignal: (initial?: boolean) => SettableSignal =
+  queryCore.makeSignal
+
+/**
  * Whether the host is visible, such as a browser tab in the foreground.
  * Defaults to always true, so servers and CLIs provide nothing.
  *
@@ -2392,22 +2467,6 @@ const argsEncoder = (ast: SchemaAST.AST): (args: unknown) => unknown => {
   const drop = dropUndefinedOf(ast)
   return drop === null ? encode : (args) => encode(drop(args))
 }
-
-// -----------------------------------------------------------------------------
-// Host signals
-// -----------------------------------------------------------------------------
-
-interface SettableSignal extends Signal {
-  readonly set: (value: boolean) => void
-}
-
-/**
- * A settable signal, for tests.
- *
- * @internal
- */
-export const makeSignal: (initial?: boolean) => SettableSignal =
-  queryCore.makeSignal
 
 // -----------------------------------------------------------------------------
 // Problems
