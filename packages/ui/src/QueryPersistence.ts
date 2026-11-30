@@ -15,8 +15,8 @@
  *   `previousSuccess` (including fetches that fail before hydration adoption).
  * - Fetches, Command `writes`, and infinite query `loadMore`/`reset` are saved;
  *   optimistic patches and Failures are not. Writes flush at most once per
- *   second, immediately when `Query.Visibility` drops to `false`, and once on
- *   Scope close.
+ *   second, immediately when `Query.Visibility` drops to `false` (or settles
+ *   while already `false`), and once on Scope close.
  *
  * **Gotchas**
  *
@@ -234,7 +234,7 @@ export const layerKvs = (options: {
         Effect.andThen(waitDebounce),
         Effect.andThen(Effect.uninterruptible(flushOnce)),
         Effect.forever,
-        Effect.forkScoped
+        Effect.forkScoped({ startImmediately: true })
       )
 
       const persistence: queryCore.Persistence = {
@@ -253,7 +253,7 @@ export const layerKvs = (options: {
             return undefined
           }
         },
-        save: (def, argsKey, result, report) => {
+        save: (def, argsKey, result, report, immediateFlush) => {
           if (result._tag !== "Success" || !persisted(def)) return
           let value: unknown
           try {
@@ -269,6 +269,7 @@ export const layerKvs = (options: {
             savedAt: clock.currentTimeMillisUnsafe()
           })
           dirty.set(key, () => report(failed(def.name, "write")))
+          if (immediateFlush) immediate.openUnsafe()
           pending.openUnsafe()
         },
         flush: () => {

@@ -1676,8 +1676,9 @@ export interface Signal {
  *
  * When it goes from false to true, and `Connectivity` is true as well, the
  * cache refetches every watched entry that is stale or whose interval elapsed
- * meanwhile. When it goes from true to false, any `QueryPersistence` backend
- * flushes pending writes immediately. While it's false, intervals don't fire.
+ * meanwhile. When it goes from true to false — or when a persisted write
+ * settles while it is already false — any `QueryPersistence` backend flushes
+ * pending writes immediately. While it's false, intervals don't fire.
  * The cache reads it once, when it's built.
  *
  * @stability experimental
@@ -5710,7 +5711,13 @@ const buildCache = (
     }
   }
   const save = (entry: Entry, result: Settled): void =>
-    persistence?.save(entry.def, entry.argsKey, result, report)
+    persistence?.save(
+      entry.def,
+      entry.argsKey,
+      result,
+      report,
+      !visibility.get()
+    )
   /** A settle or a stored write: patches held after success are confirmed and go. */
   const store = (entry: Entry, result: Settled): void => {
     save(entry, result)

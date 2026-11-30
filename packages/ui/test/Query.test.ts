@@ -2347,16 +2347,48 @@ describe("Query", () => {
       yield* flush
       assert.strictEqual(slowDup.stats().setCalls, 1)
 
-      current = "v2"
-      yield* GetNote.get({}).pipe(Effect.provideContext(dupCtx))
-      yield* flush
-      // Second false emission is not a falling edge: must wait for the 1s debounce.
+      // Duplicate false emissions (e.g. iOS inactive -> background) with no new dirt do not write again.
       visibility.emit(false)
       yield* flush
       assert.strictEqual(slowDup.stats().setCalls, 1)
+
+      // A persisted write settling while already hidden flushes immediately instead of waiting 1s.
+      current = "v2"
+      yield* GetNote.get({}).pipe(Effect.provideContext(dupCtx))
+      yield* flush
+      assert.strictEqual(slowDup.stats().setCalls, 2)
+      assert.deepStrictEqual(yield* slowDup.storedValues, ["v2"])
       yield* advance(1000)
       assert.strictEqual(slowDup.stats().setCalls, 2)
       yield* Scope.close(dupScope, Exit.void)
+
+      // A cache built while visibility is already false flushes saves immediately too.
+      const slowHiddenInit = yield* makeSlowStore
+      const hiddenVis = makeRawSignal(false)
+      const hiddenInitLayer = Layer.merge(GetNote.layer, Query.layer()).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(Query.Visibility, hiddenVis.signal),
+            QueryPersistence.layerKvs({
+              prefix: "init-hidden",
+              maxAge: "7 days"
+            }).pipe(Layer.provide(slowHiddenInit.layer))
+          )
+        )
+      )
+      const hiddenInitScope = yield* Scope.make()
+      const hiddenInitCtx = yield* Layer.buildWithScope(
+        hiddenInitLayer,
+        hiddenInitScope
+      )
+      current = "born-hidden"
+      yield* GetNote.get({}).pipe(Effect.provideContext(hiddenInitCtx))
+      yield* flush
+      assert.strictEqual(slowHiddenInit.stats().setCalls, 1)
+      assert.deepStrictEqual(yield* slowHiddenInit.storedValues, [
+        "born-hidden"
+      ])
+      yield* Scope.close(hiddenInitScope, Exit.void)
 
       // Default alwaysTrue Visibility causes no early flush before the 1s debounce.
       const slowDefault = yield* makeSlowStore
@@ -2421,6 +2453,63 @@ describe("Query", () => {
       assert.isDefined(cacheCtx1)
       yield* Scope.close(sharedScope, Exit.void)
     })
+  })
+
+  it.effect("QueryPersistence enters store.set synchronously inside a cold visibility-hidden callback", () => {
+    class GetNote extends Query.Service<GetNote>()("notes/ColdSync", {
+      success: Schema.String,
+      staleTime: 0,
+      persist: true
+    }) {
+      static readonly layer = this.toLayer(() => Effect.succeed("cold-v1"))
+    }
+    return Effect.gen(function*() {
+      const events: Array<string> = []
+      const memory = yield* KeyValueStore.KeyValueStore
+      const syncStore: KeyValueStore.KeyValueStore = {
+        ...memory,
+        set: (key, value) =>
+          Effect.suspend(() => {
+            events.push("store.set")
+            return memory.set(key, value)
+          })
+      }
+      const visibility = makeRawSignal(true)
+      const appLayer = Layer.merge(GetNote.layer, Query.layer()).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(Query.Visibility, visibility.signal),
+            QueryPersistence.layerKvs({
+              prefix: "cold-sync",
+              maxAge: "7 days"
+            }).pipe(
+              Layer.provide(
+                Layer.succeed(KeyValueStore.KeyValueStore, syncStore)
+              )
+            )
+          )
+        )
+      )
+      const scope = yield* Scope.make()
+      const ctx = yield* Layer.buildWithScope(appLayer, scope)
+
+      // Cold writer (no prior flush/yield): save and immediately drop visibility in the same turn.
+      yield* GetNote.get({}).pipe(Effect.provideContext(ctx))
+      events.push("enter")
+      visibility.emit(false)
+      events.push("return")
+      queueMicrotask(() => events.push("microtask"))
+      yield* flush
+
+      assert.deepStrictEqual(events, [
+        "enter",
+        "store.set",
+        "return",
+        "microtask"
+      ])
+      assert.strictEqual((yield* memory.keys).length, 1)
+      yield* Scope.close(scope, Exit.void)
+    }).pipe(Effect.provide(Layer.fresh(KeyValueStore.layerMemory)))
   })
 
   it.effect("reactivityKeys invalidates matching entries before staleTime without affecting other keys", () => {

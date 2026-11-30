@@ -357,10 +357,11 @@ export interface Persistence {
     def: ReturnType<typeof Query.defOf>,
     argsKey: string,
     result: AsyncResult.AsyncResult<any, any>,
-    report: (problem: Query.Problem.Any) => void
+    report: (problem: Query.Problem.Any) => void,
+    immediate?: boolean
   ) => void
   /** Flushes dirty entries ahead of the debounce timer (e.g. when visibility drops). */
-  readonly flush?: (() => void) | undefined
+  readonly flush: () => void
 }
 
 /** @internal */
